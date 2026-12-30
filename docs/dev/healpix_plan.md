@@ -263,6 +263,10 @@ Planned levers:
 
 *Added 2026-12-30, Jessica Lu.*
 
+For a detailed description of how these integrals are implemented today,
+and how each would change for HEALPix, see
+[healpix_integrals.md](healpix_integrals.md).
+
 HEALPix mainly affects one integral: the mass of each population in the field,
 which sets how many stars are drawn. With the masked polar grid in the current
 plan, most tested errors were 0.1–1% per pixel, but one thin-disk pixel near
