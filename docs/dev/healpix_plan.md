@@ -1,7 +1,9 @@
 # HEALPix support: plan
 
 - **Branch:** `healpix` (from `version2` @ `13e4c57`)
-- **Status:** Draft. Nothing is implemented yet.
+- **Status:** Draft. Nothing is implemented yet. A review of the numerical
+  integrals (2026-12-30) changes parts of the design: see
+  [Review: HEALPix impact on SynthPop's numerical integrals](#review-healpix-impact-on-synthpops-numerical-integrals).
 - **Started:** 2026-12-18
 
 ## Goal
@@ -136,6 +138,11 @@ dependency, imported only when `field_shape == "healpix"`.
 
 ### 2. `pixel` mode: new `healpix` field shape in `PopulationDensity`
 
+> **Update (2026-12-30):** the review found that the masked grid below gives
+> errors up to 22% per pixel near the plane and misses the NSC. It recommends
+> nested HEALPix sub-pixels instead, with no rejection step. Steps 1–4 are
+> kept here for the record.
+
 1. **Bounding grid.** Reuse `make_density_grid_circle()` centered on the
    pixel center. Its radius is the distance to the farthest pixel vertex
    (from `hp.boundaries`) plus a small margin, not the global
@@ -187,6 +194,11 @@ the per-pixel summary.
   across jobs. The code uses global `np.random`, so this is a re-seed, not a
   refactor.
 
+  > **Update (2026-12-30):** per-pixel seeds are not enough on their own:
+  > `lost_mass_option: 1` estimates the mass-loss ratio in whichever pixel
+  > runs first. Compute it once per population with a fixed seed before any
+  > pixel runs (review, recommendation 6).
+
 ### 5. Extinction for the whole sky
 
 The current defaults (`Surot`) cover only the bulge, so the boundary assert
@@ -201,6 +213,11 @@ fails off the bulge. We need a map that covers the whole sky:
   plane.
 - A hybrid (for example Surot in the bulge, galaxia_3d elsewhere) is a later
   option, following the existing `hybrid_*` modules.
+
+> **Update (2026-12-30):** maps that integrate along one sightline per field
+> (Lallement, GUMS with `per_sightline=True`) give every star in a pixel the
+> same extinction. Require per-star extinction in HEALPix mode, or use
+> `galaxia_3d` (review, recommendation 5).
 
 ## Performance
 
@@ -229,12 +246,164 @@ Planned levers:
   per-population `PopulationDensity` keyword, and its initial value is
   clamped to at least 10 pc. Scale it with pixel size in decimated runs
   (e.g. 50–200 pc).
+
+  > **Update (2026-12-30):** at 50 pc the mass error in a pixel near the plane
+  > grows to +200% for `thin_disk_1`. Set angular and distance resolution
+  > separately, and keep distance steps at 50 pc or finer toward the poles.
+  > Measured cost at 10 pc: 10 s and 3.2 GB for one population in one nside=8
+  > pixel.
 - Skip a population in a pixel when a coarse pre-integral of its mass is
   ≪ `scale_factor` × mean mass. Examples are the NSC, NSD and bulge at high
   latitude.
 - Run in parallel over pixels, with a `multiprocessing` pool inside one run
   or pixel subsets as cluster array jobs. The seeding scheme above makes the
   two equivalent.
+
+## Review: HEALPix impact on SynthPop's numerical integrals
+
+*Added 2026-12-30, Jessica Lu.*
+
+HEALPix mainly affects one integral: the mass of each population in the field,
+which sets how many stars are drawn. With the masked polar grid in the current
+plan, most tested errors were 0.1–1% per pixel, but one thin-disk pixel near
+the plane was off by 22%. It can also miss the nuclear star cluster entirely.
+Integrating over nested HEALPix sub-pixels avoids the pixel-edge error, but
+the Galactic Center still needs adaptive refinement.
+
+### Which integrals are affected
+
+| Integral | Where | Effect of HEALPix |
+|---|---|---|
+| Mass in the field, ∫ρ d² dΩ dd | `_population_density.py`, `update_location` | **High.** Sets the star count. Needs a new angular scheme. |
+| Position sampling (inverts the same integral) | `draw_random_positions` | **High.** Inherits every error in the mass grid. |
+| Extinction along the sightline | `lallement2019.py`, `lallement2022.py`, `gums.py` | **High** with those maps. By default, one sightline serves the whole field. |
+| Evolved-to-initial mass ratio | `estimate_average_mass_correction` | **Medium.** Depends on which pixel runs first. |
+| Initial mass function, velocity distributions | `initial_mass_function/`, `kinematics/` | **None.** They depend on mass or position, not on field shape. |
+
+`center_cone` mode leaves the integration code unchanged, because each cone
+is an ordinary small circle. Its problem is scaling the cone up to the pixel.
+For nside=8 pixels near the plane, that scaling gives about 10 times too much
+mass for `thin_disk_1` and 2 times too much for `thin_disk_7`. In the pixel
+centered at b = −4.8° it gives 71% too little for `thin_disk_7`.
+
+### Mass in a pixel
+
+The plan puts a circular grid around each pixel and zeroes the nodes outside
+it. The trapezoid rule then sees a jagged edge. The alternative splits each
+pixel into nested HEALPix sub-pixels, which have equal area and tile the
+pixel exactly, and evaluates one distance integral per sub-pixel.
+
+Error in population mass, relative to a reference with 16,384 sub-pixels:
+
+| nside | Pixel center (l, b) | Population | Masked grid, 10 pc | 1,024 sub-pixels |
+|---:|---|---|---:|---:|
+| 8 | 0°, −4.8° | thin_disk_1 | +22% | −3.8% |
+| 8 | 0°, −4.8° | thin_disk_7 | +0.51% | −0.08% |
+| 8 | 0°, −4.8° | bulge | +0.42% | +0.002% |
+| 8 | 5.6°, 0° | thin_disk_1 | −0.64% | +0.19% |
+| 16 | 2.8°, −4.8° | thin_disk_1 | +0.76% | −0.03% |
+| 16 | 2.8°, −4.8° | thin_disk_7 | +0.80% | −0.03% |
+| 16 | 2.8°, −4.8° | bulge | +0.48% | −0.005% |
+
+The masked grid used 6,561–6,724 angular nodes at nside=8 and 2,050 at
+nside=16, so sub-pixels were more accurate with fewer evaluations.
+
+- **Coarser grids:** the plan suggests 50–200 pc for speed. At 50 pc the
+  (0°, −4.8°) errors grow to +200% for `thin_disk_1`, +9.5% for
+  `thin_disk_7` and +4.8% for the bulge.
+- **Small pixels:** the code never uses fewer than 50 × 25 angular nodes. At
+  nside=32 and 64 that minimum sets the grid, and a constant density shows
+  about 1% scatter per pixel at any resolution from 10 to 200 pc.
+- **Distance steps:** these matter much less. A 50 pc step changed the mass
+  by less than 0.001% in most pixels. The exception is `thin_disk_1` toward
+  the pole, off by 0.6% at 50 pc, 15% at 100 pc and 77% at 200 pc.
+
+### The Galactic Center
+
+At nside 4 through 64, (l, b) = (0°, 0°) is a corner shared by four pixels.
+The model's nuclear star cluster (NSC) sits 0.07° from that corner, and its
+mass splits 53% / 47% between two pixels. It is only about 0.1° across, so it
+always falls at a pixel edge, far from the grid center.
+
+- **NSC with the masked grid:** at nside 8 and 16, three of the four pixels
+  return zero mass and the fourth crashes with an `IndexError`. One of the
+  zero-mass pixels should hold 53% of the cluster.
+- **This already happens without HEALPix:** a circle of radius 2.8° centered
+  at l = 2° contains the whole NSC but returns zero mass. A circle of radius
+  1.5° at l = 1° crashes. Fields centered on the Galactic Center are correct
+  to 0.1%.
+- **Cause of the crash:**
+  [_population_density.py:265](../../synthpop/modules/population_density/_population_density.py#L265)
+  clips to `len(...)`, while the matching lines elsewhere clip to
+  `len(...) - 1`.
+- **Nuclear stellar disk (NSD):** the masked grid summed over the four pixels
+  is 0.7% low at nside=8 and 2.1% high at nside=16. With 1,024 sub-pixels per
+  pixel the error is below 0.1%.
+- **Sub-pixels alone do not fix the NSC:** 1,024 per pixel miss all of it at
+  nside=8 and 54% at nside=16. Repeatedly splitting only the sub-pixels near
+  the center recovers it to 1.3%. That last 1.3% did not shrink with finer
+  settings, and its cause is still unknown.
+
+### Other effects
+
+- **Extinction:** the Lallement and GUMS maps default to
+  `per_sightline=True`, which integrates dust along the mean (l, b) of all
+  stars. In a smooth toy dust disk at nside=16, l ≈ 30°, b ≈ 0°, true A0 at
+  3 kpc spans 2.9–4.4 mag, but every star gets 4.5. Averaging l also fails
+  where a pixel crosses l = 0° if longitudes run 0–360°, as the plan
+  proposes. `galaxia_3d` looks up each star separately, so it avoids both
+  problems.
+- **Mass-loss correction:** `lost_mass_option: 1` computes the ratio in the
+  first field and reuses it. Splitting pixels across jobs would give each job
+  its own random estimate. Per-pixel seeds alone therefore do not make runs
+  reproducible, as the plan assumes.
+- **Circle volume element:** the code weights by sin(r) but places points as
+  (Δl, Δb) offsets, which are not quite the same geometry. The total is off
+  by 0.07% at 7.5° and 0.3% at 14.6°.
+- **Box volume element:**
+  [_population_density.py:387](../../synthpop/modules/population_density/_population_density.py#L387)
+  converts to radians twice, so its cosine is effectively 1. That is nearly
+  right for small boxes, and 0.3% off at 14.7°. The correct factor is
+  cos(Δb), measured from the field center. Removing only the extra conversion
+  would leave cos(b) and halve the mass at b = 60°.
+- **Cost:** one population in one nside=8 pixel at 10 pc took 10 s and
+  3.2 GB. That is roughly a day for 768 pixels × 12 populations run one at a
+  time. The code also builds the same grid twice, because the direction
+  spacing never meets the requested resolution.
+- **Star counts for number densities:** `get_n_star_expected`
+  ([population.py:650](../../synthpop/population.py#L650)) sets the count,
+  then overwrites it by dividing by the average mass. This affects `gums_bar`
+  and `besancon2003_bulge` today, and would carry into the per-pixel expected
+  counts.
+
+### Recommended changes to the plan
+
+1. Fix the existing problems first: the line 265 crash, the missed
+   off-center NSC, the box cosine and the number star count.
+2. In `pixel` mode, replace the masked polar grid with nested sub-pixels. To
+   draw a star, pick a sub-pixel by mass, then a distance, then a uniform
+   position inside it. No stars need rejecting.
+3. Split sub-pixels further where the mass has not converged, and always
+   around the Galactic Center. Thin disks near the plane need this too.
+4. Set angular and distance resolution separately. Keep distance steps at
+   50 pc or finer toward the poles.
+5. Require per-star extinction in HEALPix mode, or use `galaxia_3d`.
+6. Compute the mass-loss ratio once per population with a fixed seed, before
+   any pixel runs.
+7. Add two tests: the four Galactic Center pixels must sum to the full NSC
+   and NSD mass, and `thin_disk_1` must converge at |b| < 5°. The planned
+   constant-density test would miss both failures.
+
+### How this was tested
+
+Tests used the `healpix` branch at commit `0547640`, calling the real density
+classes and `update_location` with a pixel mask added from outside. No
+repository code was changed. The 10 pc masked-grid errors used the plan's
+angular grid with 50 pc distance steps.
+
+Not tested: a full SynthPop run with stars and isochrones, real extinction
+maps (the dust result is a toy model), and drawing stars from sub-pixels. The
+all-sky cost is extrapolated from one pixel.
 
 ## Phases
 
@@ -299,6 +468,10 @@ New tests go in `synthpop/tests/test_healpix.py` (pytest, `py314` env):
    density near the center, within Poisson noise.
 6. **Reproducibility:** splitting pixels across two runs gives the same
    stars as one run.
+7. **Galactic Center** (added from the review): the four pixels that meet at
+   (0°, 0°) sum to the full NSC and NSD mass.
+8. **Thin disk near the plane** (added from the review): the `thin_disk_1`
+   mass converges in pixels at |b| < 5°.
 
 ## Files likely to change
 
